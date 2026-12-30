@@ -137,7 +137,12 @@ impl VfsNodeOps for RootDirectory {
             if rest_path.is_empty() {
                 ax_err!(PermissionDenied) // cannot rename mount points
             } else {
-                fs.root_dir().rename(rest_path, dst_path)
+                self.lookup_mounted_fs(dst_path, |target, dst| {
+                    if !Arc::ptr_eq(&fs, &target) || dst.is_empty() {
+                        return ax_err!(InvalidInput);
+                    }
+                    fs.root_dir().rename(rest_path, dst)
+                })
             }
         })
     }
@@ -302,9 +307,6 @@ pub(crate) fn set_current_dir(path: &str) -> AxResult {
 }
 
 pub(crate) fn rename(old: &str, new: &str) -> AxResult {
-    if parent_node_of(None, new).lookup(new).is_ok() {
-        warn!("dst file already exist, now remove it");
-        remove_file(None, new)?;
-    }
+    // The filesystem validates both names before replacing an existing entry.
     parent_node_of(None, old).rename(old, new)
 }

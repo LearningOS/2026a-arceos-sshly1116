@@ -141,6 +141,41 @@ impl VfsNodeOps for DirNode {
         }
     }
 
+    fn rename(&self, src: &str, dst: &str) -> VfsResult {
+        let (old, from) = split_path(src);
+        let (new, to) = split_path(dst);
+        if matches!(old, "" | "." | "..") || matches!(new, "" | "." | "..") {
+            return Err(VfsError::InvalidInput);
+        }
+        match (from, to) {
+            (Some(a), Some(b)) if old == new => {
+                let dir = self
+                    .children
+                    .read()
+                    .get(old)
+                    .cloned()
+                    .ok_or(VfsError::NotFound)?;
+                dir.rename(a, b)
+            }
+            (None, None) => {
+                let mut entries = self.children.write();
+                let node = entries.get(old).ok_or(VfsError::NotFound)?;
+                if old == new {
+                    return Ok(());
+                }
+                if node.as_any().is::<DirNode>()
+                    || entries.get(new).is_some_and(|n| n.as_any().is::<DirNode>())
+                {
+                    return Err(VfsError::Unsupported);
+                }
+                let node = entries.remove(old).unwrap();
+                entries.insert(new.into(), node);
+                Ok(())
+            }
+            _ => Err(VfsError::Unsupported),
+        }
+    }
+
     fn remove(&self, path: &str) -> VfsResult {
         log::debug!("remove at ramfs: {}", path);
         let (name, rest) = split_path(path);

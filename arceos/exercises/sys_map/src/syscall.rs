@@ -1,13 +1,13 @@
 #![allow(dead_code)]
 
-use core::ffi::{c_void, c_char, c_int};
-use axhal::arch::TrapFrame;
-use axhal::trap::{register_trap_handler, SYSCALL};
+use arceos_posix_api as api;
 use axerrno::LinuxError;
+use axhal::arch::TrapFrame;
+use axhal::paging::MappingFlags;
+use axhal::trap::{register_trap_handler, SYSCALL};
 use axtask::current;
 use axtask::TaskExtRef;
-use axhal::paging::MappingFlags;
-use arceos_posix_api as api;
+use core::ffi::{c_char, c_int, c_void};
 
 const SYS_IOCTL: usize = 29;
 const SYS_OPENAT: usize = 56;
@@ -100,9 +100,14 @@ bitflags::bitflags! {
 fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
     ax_println!("handle_syscall [{}] ...", syscall_num);
     let ret = match syscall_num {
-         SYS_IOCTL => sys_ioctl(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _) as _,
+        SYS_IOCTL => sys_ioctl(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _) as _,
         SYS_SET_TID_ADDRESS => sys_set_tid_address(tf.arg0() as _),
-        SYS_OPENAT => sys_openat(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _, tf.arg3() as _),
+        SYS_OPENAT => sys_openat(
+            tf.arg0() as _,
+            tf.arg1() as _,
+            tf.arg2() as _,
+            tf.arg3() as _,
+        ),
         SYS_CLOSE => sys_close(tf.arg0() as _),
         SYS_READ => sys_read(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
         SYS_WRITE => sys_write(tf.arg0() as _, tf.arg1() as _, tf.arg2() as _),
@@ -110,11 +115,11 @@ fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
         SYS_EXIT_GROUP => {
             ax_println!("[SYS_EXIT_GROUP]: system is exiting ..");
             axtask::exit(tf.arg0() as _)
-        },
+        }
         SYS_EXIT => {
             ax_println!("[SYS_EXIT]: system is exiting ..");
             axtask::exit(tf.arg0() as _)
-        },
+        }
         SYS_MMAP => sys_mmap(
             tf.arg0() as _,
             tf.arg1() as _,
@@ -140,7 +145,66 @@ fn sys_mmap(
     fd: i32,
     _offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    use memory_addr::{VirtAddr, VirtAddrRange, PAGE_SIZE_4K};
+    syscall_body!(sys_mmap, {
+        let perms = MmapProt::from_bits(prot).ok_or(LinuxError::EINVAL)?;
+        let mode = MmapFlags::from_bits(flags).ok_or(LinuxError::EINVAL)?;
+        let mask = PAGE_SIZE_4K - 1;
+        if length == 0 || _offset < 0 || (_offset as usize & mask) != 0 || perms.is_empty() {
+            return Err(LinuxError::EINVAL);
+        }
+        if !mode.contains(MmapFlags::MAP_PRIVATE)
+            || mode.intersects(MmapFlags::MAP_SHARED | MmapFlags::MAP_FIXED)
+        {
+            return Err(LinuxError::ENOSYS);
+        }
+        let size = length.checked_add(mask).ok_or(LinuxError::ENOMEM)? & !mask;
+        let curr = current();
+        let mut space = curr.task_ext().aspace.lock();
+        let limit = VirtAddrRange::from_start_size(space.base(), space.size());
+        let hint = VirtAddr::from((addr as usize & !mask).max(PAGE_SIZE_4K));
+        let base = space
+            .find_free_area(hint, size, limit)
+            .ok_or(LinuxError::ENOMEM)?;
+        space
+            .map_alloc(base, size, perms.into(), true)
+            .map_err(|_| LinuxError::ENOMEM)?;
+        if !mode.contains(MmapFlags::MAP_ANONYMOUS) {
+            // Populate private pages through their kernel mappings. A read-only
+            // user mapping never needs a temporary user write permission.
+            let original = api::sys_lseek(fd, 0, 1);
+            let result = (|| {
+                if original < 0 || api::sys_lseek(fd, _offset as _, 0) < 0 {
+                    return Err(LinuxError::EBADF);
+                }
+                let mut buf = [0u8; 1024];
+                let mut done = 0;
+                while done < length {
+                    let n =
+                        api::sys_read(fd, buf.as_mut_ptr().cast(), buf.len().min(length - done));
+                    if n < 0 {
+                        return Err(LinuxError::EIO);
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    space
+                        .write(base + done, &buf[..n as usize])
+                        .map_err(|_| LinuxError::EFAULT)?;
+                    done += n as usize;
+                }
+                Ok(())
+            })();
+            if original >= 0 {
+                api::sys_lseek(fd, original, 0);
+            }
+            if let Err(err) = result {
+                let _ = space.unmap(base, size);
+                return Err(err);
+            }
+        }
+        Ok(usize::from(base) as isize)
+    })
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {

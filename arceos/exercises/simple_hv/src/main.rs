@@ -3,30 +3,33 @@
 #![feature(asm_const)]
 #![feature(riscv_ext_intrinsics)]
 
+extern crate alloc;
 #[cfg(feature = "axstd")]
 extern crate axstd as std;
-extern crate alloc;
 #[macro_use]
 extern crate axlog;
 
+mod csrs;
+mod loader;
+mod regs;
+mod sbi;
 mod task;
 mod vcpu;
-mod regs;
-mod csrs;
-mod sbi;
-mod loader;
 
-use vcpu::VmCpuRegisters;
-use riscv::register::{scause, sstatus, stval};
-use csrs::defs::hstatus;
-use tock_registers::LocalRegisterCopy;
-use csrs::{RiscvCsrTrait, CSR};
-use vcpu::_run_guest;
-use sbi::SbiMessage;
-use loader::load_vm_image;
-use axhal::mem::PhysAddr;
 use crate::regs::GprIndex::{A0, A1};
+use axhal::mem::PhysAddr;
+use csrs::defs::hstatus;
+use csrs::{RiscvCsrTrait, CSR};
+use loader::load_vm_image;
+use riscv::register::{scause, sstatus, stval};
+use sbi::SbiMessage;
+use tock_registers::LocalRegisterCopy;
+use vcpu::VmCpuRegisters;
+use vcpu::_run_guest;
 
+const VIRTUAL_HART_ID: usize = 0x1234;
+const DEVICE_ADDR: usize = 0x40;
+const DEVICE_VALUE: usize = 0x6688;
 const VM_ENTRY: usize = 0x8020_0000;
 
 #[cfg_attr(feature = "axstd", no_mangle)]
@@ -50,10 +53,7 @@ fn main() {
     prepare_vm_pgtable(ept_root);
 
     // Kick off vm and wait for it to exit.
-    while !run_guest(&mut ctx) {
-    }
-
-    panic!("Hypervisor ok!");
+    while !run_guest(&mut ctx, &uspace) {}
 }
 
 fn prepare_vm_pgtable(ept_root: PhysAddr) {
@@ -67,16 +67,15 @@ fn prepare_vm_pgtable(ept_root: PhysAddr) {
     }
 }
 
-fn run_guest(ctx: &mut VmCpuRegisters) -> bool {
+fn run_guest(ctx: &mut VmCpuRegisters, memory: &axmm::AddrSpace) -> bool {
     unsafe {
         _run_guest(ctx);
     }
 
-    vmexit_handler(ctx)
+    vmexit_handler(ctx, memory)
 }
 
-#[allow(unreachable_code)]
-fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
+fn vmexit_handler(ctx: &mut VmCpuRegisters, memory: &axmm::AddrSpace) -> bool {
     use scause::{Exception, Trap};
 
     let scause = scause::read();
@@ -94,25 +93,44 @@ fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
                         assert_eq!(a1, 0x1234);
                         ax_println!("Shutdown vm normally!");
                         return true;
-                    },
-                    _ => todo!(),
+                    }
+                    other => panic!("Unsupported guest SBI: {:?}", other),
                 }
             } else {
                 panic!("bad sbi message! ");
             }
-        },
-        Trap::Exception(Exception::IllegalInstruction) => {
-            panic!("Bad instruction: {:#x} sepc: {:#x}",
-                stval::read(),
-                ctx.guest_regs.sepc
-            );
-        },
-        Trap::Exception(Exception::LoadGuestPageFault) => {
-            panic!("LoadGuestPageFault: stval{:#x} sepc: {:#x}",
-                stval::read(),
-                ctx.guest_regs.sepc
-            );
-        },
+        }
+        Trap::Exception(
+            cause @ (Exception::IllegalInstruction | Exception::LoadGuestPageFault),
+        ) => {
+            // Fetch the guest instruction from its mapped image. stval may be zero for an illegal CSR.
+            let mut bytes = [0u8; 4];
+            memory
+                .read(ctx.guest_regs.sepc.into(), &mut bytes)
+                .expect("invalid guest PC");
+            let instruction = u32::from_le_bytes(bytes);
+            let rd = regs::GprIndex::from_raw((instruction >> 7) & 31).unwrap();
+            let value = match cause {
+                // CSRRS rd, mhartid, zero reads the virtual hart identifier.
+                Exception::IllegalInstruction if instruction & !0xf80 == 0xf1402073 => {
+                    VIRTUAL_HART_ID
+                }
+                // The guest board exposes a read-only 64-bit register at 0x40.
+                Exception::LoadGuestPageFault
+                    if instruction & 0x707f == 0x3003 && stval::read() == DEVICE_ADDR =>
+                {
+                    DEVICE_VALUE
+                }
+                _ => panic!(
+                    "Unsupported guest instruction {:#x} at {:#x}, stval={:#x}",
+                    instruction,
+                    ctx.guest_regs.sepc,
+                    stval::read()
+                ),
+            };
+            ctx.guest_regs.gprs.set_reg(rd, value);
+            ctx.guest_regs.sepc += 4;
+        }
         _ => {
             panic!(
                 "Unhandled trap: {:?}, sepc: {:#x}, stval: {:#x}",
@@ -127,9 +145,8 @@ fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
 
 fn prepare_guest_context(ctx: &mut VmCpuRegisters) {
     // Set hstatus
-    let mut hstatus = LocalRegisterCopy::<usize, hstatus::Register>::new(
-        riscv::register::hstatus::read().bits(),
-    );
+    let mut hstatus =
+        LocalRegisterCopy::<usize, hstatus::Register>::new(riscv::register::hstatus::read().bits());
     // Set Guest bit in order to return to guest mode.
     hstatus.modify(hstatus::spv::Guest);
     // Set SPVP bit in order to accessing VS-mode memory from HS-mode.
